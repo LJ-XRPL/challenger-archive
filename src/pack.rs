@@ -213,6 +213,54 @@ pub fn read_ledger_from_pack_with_dict(
     Ok(Some(plain))
 }
 
+/// Decompresses all non-empty ledger slots from a `CHALPACK` blob in parallel, returning
+/// the decoded footer and `(seq, uncompressed_bytes)` sorted by ascending sequence.
+pub fn decode_all_ledgers_from_pack(
+    pack_bytes: &[u8],
+    dict: Option<&[u8]>,
+) -> Result<(PackFooter, Vec<(u32, Vec<u8>)>), String> {
+    let footer = decode_footer(pack_bytes)?;
+    if footer.version == PACK_VERSION_ZSTD_DICT && dict.is_none() {
+        return Err("CHALPACK v3 requires a zstd dictionary to decompress".into());
+    }
+    let version = footer.version;
+    let base_seq = footer.base_seq;
+    let decoded: Result<Vec<Option<(u32, Vec<u8>)>>, String> = footer
+        .slots
+        .par_iter()
+        .enumerate()
+        .map(|(idx, slot)| {
+            if slot.len == 0 {
+                return Ok(None);
+            }
+            let start = slot.offset as usize;
+            let end = start
+                .checked_add(slot.len as usize)
+                .ok_or_else(|| "slot range overflow".to_owned())?;
+            if end > pack_bytes.len() {
+                return Err("slot range out of bounds".into());
+            }
+            let mut plain = Vec::new();
+            if version == PACK_VERSION_GZIP {
+                let mut dec = flate2::read::GzDecoder::new(&pack_bytes[start..end]);
+                dec.read_to_end(&mut plain).map_err(|e| e.to_string())?;
+            } else if version == PACK_VERSION_ZSTD_DICT {
+                let d = dict.ok_or("CHALPACK v3 requires a zstd dictionary to decompress")?;
+                let mut dec = zstd::stream::Decoder::with_dictionary(&pack_bytes[start..end], d)
+                    .map_err(|e| e.to_string())?;
+                dec.read_to_end(&mut plain).map_err(|e| e.to_string())?;
+            } else {
+                let mut dec = zstd::stream::Decoder::new(&pack_bytes[start..end])
+                    .map_err(|e| e.to_string())?;
+                dec.read_to_end(&mut plain).map_err(|e| e.to_string())?;
+            }
+            Ok(Some((base_seq + idx as u32, plain)))
+        })
+        .collect();
+    let entries = decoded?.into_iter().flatten().collect();
+    Ok((footer, entries))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

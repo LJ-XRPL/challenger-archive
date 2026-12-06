@@ -14,7 +14,10 @@ mod xrpla;
 use binary::{
     decode_binary_ledger, encode_binary_ledger, encode_roaring_account_index, BinaryLedger,
 };
-use pack::{encode_pack_with_codec, read_ledger_from_pack_with_dict, PackCodec, PackEntry};
+use pack::{
+    decode_all_ledgers_from_pack, encode_pack_with_codec, read_ledger_from_pack_with_dict,
+    PackCodec, PackEntry,
+};
 use r2::{ObjectStore, R2Client};
 use roaring::RoaringBitmap;
 use serde_json::{json, Value};
@@ -48,6 +51,7 @@ struct Config {
     binary_mode: bool,
     from_xrpla: bool,
     xrpla_mirror: String,
+    from_archive: Option<String>,
     use_gzip: bool,
     dict_path: Option<PathBuf>,
     train_dict: Option<PathBuf>,
@@ -77,6 +81,7 @@ fn parse_args() -> Result<Config, String> {
     let mut binary_mode = false;
     let mut from_xrpla = false;
     let mut xrpla_mirror = xrpla::DEFAULT_XRPLA_MIRROR.to_owned();
+    let mut from_archive: Option<String> = None;
     let mut use_gzip = false;
     let mut dict_path: Option<PathBuf> = None;
     let mut train_dict: Option<PathBuf> = None;
@@ -159,6 +164,10 @@ fn parse_args() -> Result<Config, String> {
             "--xrpla-mirror" => {
                 xrpla_mirror = args.next().ok_or("--xrpla-mirror requires URL")?;
             }
+            "--from-archive" => {
+                from_archive = Some(args.next().ok_or("--from-archive requires base URL")?);
+                binary_mode = true;
+            }
             "--codec" => {
                 let c = args.next().ok_or("--codec requires gzip|zstd")?;
                 use_gzip = match c.as_str() {
@@ -188,7 +197,7 @@ fn parse_args() -> Result<Config, String> {
                 println!(
                     "challenger-archive — Immutable R2 Lakehouse XRPL archiver\n\
                      \nUSAGE:\n  challenger-archive --from <SEQ> --to <SEQ> [OPTIONS]\n\
-                     \nOPTIONS:\n  --pack-size <N>        Ledgers per CHALPACK (default 1000)\n  --workers <N>          Parallel RPC fetchers (default 16)\n  --zstd-level <1..19>   Zstd compression level (default 3)\n  --rpc <URL>            Full-history JSON-RPC endpoint (repeatable)\n  --local-dir <DIR>      Write packs locally instead of R2\n  --r2-endpoint <URL>    Cloudflare R2 S3 endpoint (or R2_ENDPOINT env)\n  --r2-bucket <NAME>     Cloudflare R2 bucket name (or R2_BUCKET env)\n  --verify-read <SEQ>    Read back a ledger from the store and print summary"
+                     \nOPTIONS:\n  --pack-size <N>        Ledgers per CHALPACK (default 1000)\n  --workers <N>          Parallel fetch/pack workers (default 16)\n  --zstd-level <1..19>   Zstd compression level (default 3)\n  --rpc <URL>            Full-history JSON-RPC endpoint (repeatable)\n  --from-xrpla           Stream & verify history from xrpla bundles\n  --from-archive <URL>   Zero-trust mirror & verify from an existing Challenger Archive URL\n  --tail                 Continuously follow live validated ledgers from --rpc\n  --dict <PATH>          Trained zstd dictionary (enables CHALPACK v3)\n  --local-dir <DIR>      Write packs locally instead of R2\n  --r2-endpoint <URL>    Cloudflare R2 S3 endpoint (or R2_ENDPOINT env)\n  --r2-bucket <NAME>     Cloudflare R2 bucket name (or R2_BUCKET env)\n  --verify-read <SEQ>    Read back a ledger from the store and print summary"
                 );
                 std::process::exit(0);
             }
@@ -218,6 +227,7 @@ fn parse_args() -> Result<Config, String> {
         binary_mode,
         from_xrpla,
         xrpla_mirror,
+        from_archive,
         use_gzip,
         dict_path,
         train_dict,
@@ -518,6 +528,10 @@ async fn main() -> Result<(), String> {
             .build()
             .map_err(|e| e.to_string())?,
     );
+
+    if let Some(ref src_url) = cfg.from_archive {
+        return run_archive_mirror(&cfg, &store, &http, src_url, dict_bytes).await;
+    }
 
     let codec = if let Some(d) = dict_bytes {
         PackCodec::ZstdDict(cfg.zstd_level, d)
@@ -1355,5 +1369,293 @@ async fn run_live_tail(
                 }
             }
         }
+    }
+}
+
+/// Decodes a `CHALPACK` blob, independently verifies `SHA512Half("LWR\0" || header_118B)`
+/// `parent_hash` continuity across every sequential ledger, and rebuilds the compressed
+/// `CHALROAR` account index and 12-byte transaction fingerprint index from the verified blobs.
+fn verify_and_index_pack_bytes(
+    pack_bytes: &[u8],
+    expected_base: u32,
+    dict: Option<&[u8]>,
+) -> Result<(Vec<u8>, Vec<u8>, usize, usize, u64), String> {
+    let (footer, raw_ledgers) = decode_all_ledgers_from_pack(pack_bytes, dict)?;
+    if footer.base_seq != expected_base {
+        return Err(format!(
+            "pack base_seq mismatch: expected {expected_base}, got {}",
+            footer.base_seq
+        ));
+    }
+    if raw_ledgers.is_empty() {
+        return Err(format!("pack {expected_base} contains zero ledgers"));
+    }
+
+    let mut ledgers: Vec<BinaryLedger> = Vec::with_capacity(raw_ledgers.len());
+    let mut raw_sum = 0u64;
+    for (slot_seq, bytes) in raw_ledgers {
+        raw_sum += bytes.len() as u64;
+        let bl = decode_binary_ledger(&bytes)?;
+        if bl.seq != slot_seq {
+            return Err(format!(
+                "slot ledger seq mismatch: slot={slot_seq}, payload={}",
+                bl.seq
+            ));
+        }
+        ledgers.push(bl);
+    }
+
+    verify_binary_header_chain(&ledgers)?;
+
+    let mut roar_idx: BTreeMap<[u8; 20], RoaringBitmap> = BTreeMap::new();
+    let mut all_fps: Vec<([u8; 8], u32)> = Vec::new();
+    for bl in &ledgers {
+        let mut seen: BTreeSet<[u8; 20]> = BTreeSet::new();
+        for (tx_b, meta_b) in &bl.txs {
+            let txh = sha512_half_prefixed(b"TXN\0", tx_b);
+            let mut p8 = [0u8; 8];
+            p8.copy_from_slice(&txh[..8]);
+            all_fps.push((p8, bl.seq));
+            collect_accounts_stobject(tx_b, &mut seen);
+            collect_accounts_stobject(meta_b, &mut seen);
+        }
+        for acct in seen {
+            roar_idx.entry(acct).or_default().insert(bl.seq);
+        }
+    }
+
+    let accounts_cnt = roar_idx.len();
+    let ledgers_cnt = ledgers.len();
+    let roar_raw = encode_roaring_account_index(&roar_idx)?;
+    let roar_zst = zstd::bulk::compress(&roar_raw, 3).map_err(|e| e.to_string())?;
+    all_fps.sort_unstable_by_key(|(p8, seq)| (*p8, *seq));
+    let mut txfp_raw = Vec::with_capacity(all_fps.len() * 12);
+    for (p8, seq) in &all_fps {
+        txfp_raw.extend_from_slice(p8);
+        txfp_raw.extend_from_slice(&seq.to_le_bytes());
+    }
+    let txfp_zst = zstd::bulk::compress(&txfp_raw, 3).map_err(|e| e.to_string())?;
+    Ok((roar_zst, txfp_zst, ledgers_cnt, accounts_cnt, raw_sum))
+}
+
+async fn fetch_url_bytes_with_retry(http: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
+    let mut last_err = String::new();
+    for attempt in 0..6usize {
+        match http.get(url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                return resp
+                    .bytes()
+                    .await
+                    .map(|b| b.to_vec())
+                    .map_err(|e| format!("{url}: {e}"));
+            }
+            Ok(resp) => last_err = format!("HTTP {} from {url}", resp.status()),
+            Err(e) => last_err = format!("{url}: {e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
+    }
+    Err(format!("failed to fetch {url}: {last_err}"))
+}
+
+/// Zero-trust backfill from an existing public Challenger Archive (R2 / HTTP) into another
+/// R2 bucket or local directory. Independently decompresses every pack, verifies the full
+/// `LWR\0` / `parent_hash` chain, and rebuilds `CHALROAR` + `txfp` indices locally.
+async fn run_archive_mirror(
+    cfg: &Config,
+    store: &ObjectStore,
+    http: &Arc<reqwest::Client>,
+    source_url: &str,
+    mut dict_bytes: Option<Vec<u8>>,
+) -> Result<(), String> {
+    let base_url = source_url.trim_end_matches('/').to_owned();
+
+    if dict_bytes.is_none() {
+        let dict_url = format!("{base_url}/dicts/xrpl-v1.zdict");
+        info!(url = %dict_url, "fetching upstream CHALPACK v3 zstd dictionary");
+        let fetched = fetch_url_bytes_with_retry(http, &dict_url).await?;
+        dict_bytes = Some(fetched);
+    }
+    if let Some(ref d) = dict_bytes {
+        if cfg.overwrite || !store.exists("dicts/xrpl-v1.zdict").await? {
+            store
+                .put("dicts/xrpl-v1.zdict", d.clone(), "application/octet-stream")
+                .await?;
+            info!(
+                bytes = d.len(),
+                "stored dicts/xrpl-v1.zdict in destination archive"
+            );
+        }
+    }
+
+    let first_base = (cfg.from_seq / cfg.pack_size) * cfg.pack_size;
+    let last_base = (cfg.to_seq / cfg.pack_size) * cfg.pack_size;
+    let mut bases: Vec<u32> = Vec::new();
+    let mut b = first_base;
+    while b <= last_base {
+        bases.push(b);
+        b = b.saturating_add(cfg.pack_size);
+    }
+    bases.reverse();
+
+    let total_packs = bases.len();
+    let packs_done = Arc::new(AtomicU64::new(0));
+    let total_raw_bytes = Arc::new(AtomicU64::new(0));
+    let total_comp_bytes = Arc::new(AtomicU64::new(0));
+    let t_start = Instant::now();
+
+    info!(
+        source = %base_url,
+        from = cfg.from_seq,
+        to = cfg.to_seq,
+        pack_size = cfg.pack_size,
+        packs = total_packs,
+        workers = cfg.workers,
+        "starting zero-trust Challenger Archive mirror (newest-first)"
+    );
+
+    let sem = Arc::new(Semaphore::new(cfg.workers.max(1)));
+    let dict_arc = Arc::new(dict_bytes);
+    let mut handles = Vec::with_capacity(total_packs);
+
+    for base in bases {
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        let http = Arc::clone(http);
+        let store = store.clone();
+        let base_url = base_url.clone();
+        let dict_arc = Arc::clone(&dict_arc);
+        let overwrite = cfg.overwrite;
+        let packs_done = Arc::clone(&packs_done);
+        let total_raw_bytes = Arc::clone(&total_raw_bytes);
+        let total_comp_bytes = Arc::clone(&total_comp_bytes);
+
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            let pack_key = format!("ledgers_v3/{base:09}.cpack");
+            let idx_key = format!("acct_idx_v3/{base:09}.roar.zst");
+            let tx_idx_key = format!("tx_idx_v3/{base:09}.txfp.zst");
+
+            if !overwrite && store.exists(&pack_key).await? {
+                packs_done.fetch_add(1, Ordering::Relaxed);
+                return Ok::<(), String>(());
+            }
+
+            let pack_url = format!("{base_url}/{pack_key}");
+            let pack_bytes = fetch_url_bytes_with_retry(&http, &pack_url).await?;
+            let pack_len = pack_bytes.len() as u64;
+
+            let pack_for_verify = pack_bytes.clone();
+            let dict_for_verify = Arc::clone(&dict_arc);
+            let (roar_zst, txfp_zst, ledgers_cnt, accounts_cnt, raw_sum) =
+                tokio::task::spawn_blocking(move || {
+                    verify_and_index_pack_bytes(&pack_for_verify, base, dict_for_verify.as_deref())
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+
+            store
+                .put(&pack_key, pack_bytes, "application/octet-stream")
+                .await?;
+            store.put(&idx_key, roar_zst, "application/zstd").await?;
+            store.put(&tx_idx_key, txfp_zst, "application/zstd").await?;
+
+            total_raw_bytes.fetch_add(raw_sum, Ordering::Relaxed);
+            total_comp_bytes.fetch_add(pack_len, Ordering::Relaxed);
+            let done = packs_done.fetch_add(1, Ordering::Relaxed) + 1;
+            if done.is_multiple_of(10) || done == 1 || done as usize == total_packs {
+                let elapsed = t_start.elapsed().as_secs_f64().max(0.001);
+                let ratio = total_raw_bytes.load(Ordering::Relaxed) as f64
+                    / total_comp_bytes.load(Ordering::Relaxed).max(1) as f64;
+                info!(
+                    pack = %pack_key,
+                    done,
+                    total_packs,
+                    ledgers = ledgers_cnt,
+                    accounts = accounts_cnt,
+                    ratio = format!("{ratio:.2}x"),
+                    packs_per_sec = format!("{:.2}", done as f64 / elapsed),
+                    "mirrored & cryptographically verified CHALPACK v3"
+                );
+            }
+            Ok(())
+        }));
+    }
+
+    for h in handles {
+        h.await.map_err(|e| e.to_string())??;
+    }
+
+    info!(
+        packs = total_packs,
+        elapsed_secs = format!("{:.1}", t_start.elapsed().as_secs_f64()),
+        "Challenger Archive mirror complete"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_linked_header(seq: u32, parent_hash: [u8; 32]) -> Vec<u8> {
+        let mut h = vec![0u8; 118];
+        h[0..4].copy_from_slice(&seq.to_be_bytes());
+        h[12..44].copy_from_slice(&parent_hash);
+        h
+    }
+
+    #[test]
+    fn verify_and_index_pack_roundtrips_and_rejects_broken_chain() {
+        let h1 = make_linked_header(1000, [0x11; 32]);
+        let hash1 = sha512_half_prefixed(b"LWR\0", &h1);
+        let h2 = make_linked_header(1001, hash1);
+
+        let l1 = BinaryLedger {
+            seq: 1000,
+            header: h1,
+            txs: vec![],
+        };
+        let l2 = BinaryLedger {
+            seq: 1001,
+            header: h2,
+            txs: vec![],
+        };
+        let entries = vec![
+            PackEntry {
+                seq: 1000,
+                json_bytes: encode_binary_ledger(&l1),
+            },
+            PackEntry {
+                seq: 1001,
+                json_bytes: encode_binary_ledger(&l2),
+            },
+        ];
+        let pack_bytes = encode_pack_with_codec(1000, 10, &entries, &PackCodec::Zstd(3)).unwrap();
+        let (roar_zst, txfp_zst, ledgers_cnt, _accts, raw_sum) =
+            verify_and_index_pack_bytes(&pack_bytes, 1000, None).unwrap();
+        assert_eq!(ledgers_cnt, 2);
+        assert!(raw_sum > 0);
+        assert!(!roar_zst.is_empty());
+        assert!(!txfp_zst.is_empty());
+
+        // Tamper parent_hash on seq 1001 and confirm rejection
+        let bad_h2 = make_linked_header(1001, [0xFF; 32]);
+        let bad_l2 = BinaryLedger {
+            seq: 1001,
+            header: bad_h2,
+            txs: vec![],
+        };
+        let bad_entries = vec![
+            PackEntry {
+                seq: 1000,
+                json_bytes: encode_binary_ledger(&l1),
+            },
+            PackEntry {
+                seq: 1001,
+                json_bytes: encode_binary_ledger(&bad_l2),
+            },
+        ];
+        let bad_pack = encode_pack_with_codec(1000, 10, &bad_entries, &PackCodec::Zstd(3)).unwrap();
+        let err = verify_and_index_pack_bytes(&bad_pack, 1000, None).unwrap_err();
+        assert!(err.contains("parent_hash chain broken"));
     }
 }
