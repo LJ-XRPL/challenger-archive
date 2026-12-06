@@ -87,7 +87,7 @@ Downloads `dicts/xrpl-v1.zdict` and `ledgers_v3/*.cpack` directly over HTTP, dec
 
 ```bash
 challenger-archive \
-  --from-archive https://<public-challenger-archive-url> \
+  --from-archive https://archive.lukejudges.com \
   --from 32571 --to 108750000 \
   --pack-size 1000 \
   --workers 10
