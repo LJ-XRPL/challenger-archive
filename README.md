@@ -5,7 +5,11 @@
 
 **Immutable Rust + Cloudflare R2 full-history XRPL archive engine (`CHALPACK v3`).**
 
-`challenger-archive` compresses 12+ years of XRPL Mainnet history (`108.7M+` ledgers, `5.34B+` transactions) from ~40 TB (`rippled` NuDB) down to **~1.2–1.4 TB** on zero-egress S3/R2 object storage, enabling stateless edge readers (Cloudflare Workers, relays, analytics pipelines) to serve random-access ledgers, transactions, and account history with **zero local disk**.
+`challenger-archive` compresses 13+ years of XRPL Mainnet history (Genesis `#32,570` Jan 2013 → live tip `#108.8M+`, `5.34B+` transactions) from ~25–30 TB (`rippled` NuDB) down to **~1.92 TB** (`CHALPACK v3` packs + pack indexes) — or **~2.08 TB** with full historical state (`CHALSTATE v1` + `CHALBLOOM v1` + `CHALTXG1`) in the [Challenger monorepo](https://github.com/LJ-XRPL/challenger/tree/main/crates/challenger-archive) — on zero-egress S3/R2 object storage.
+
+- **Public Archive & Integration Guide:** [https://archive.lukejudges.com](https://archive.lukejudges.com)
+- **Live Public RPC / WebSocket (29/29 Clio parity):** `https://mesh.lukejudges.com/rpc` · `wss://mesh.lukejudges.com`
+- **Full Lakehouse v3 Crate (`CHALSTATE v1` + `CHALBLOOM v1` + `CHALTXG1`):** [`LJ-XRPL/challenger/crates/challenger-archive`](https://github.com/LJ-XRPL/challenger/tree/main/crates/challenger-archive)
 
 ---
 
@@ -38,10 +42,16 @@ XRPL Full History (existing Challenger Archive, xrpla bundles, or JSON-RPC)
         │  S3 SigV4 PUT (Cloudflare R2 or --local-dir)
         ▼
   bucket/
+   ├── manifest_v3.json
    ├── dicts/xrpl-v1.zdict
-   ├── ledgers_v3/000032000.cpack ... 108800000.cpack
-   ├── acct_idx_v3/000032000.roar.zst ...
-   └── tx_idx_v3/000032000.txfp.zst ...
+   ├── ledgers_v3/000032000.cpack ... 108800000.cpack   (~1.92 TB)
+   ├── acct_idx_v3/000032000.roar.zst ...               (~12 GB)
+   ├── tx_idx_v3/000032000.txfp.zst ...                 (~52 GB)
+   │
+   │  (Full Lakehouse v3 layers built via LJ-XRPL/challenger):
+   ├── state_v3/manifest.json + {seq:09}.cstate         (109 CPs, ~65 GB)
+   ├── state_v3/{win:09}.bloom.zst                      (109 blooms, ~40 MB)
+   └── tx_global/00.idx ... ff.idx                      (256 shards, ~64 GB)
 ```
 
 ---
@@ -88,7 +98,7 @@ Downloads `dicts/xrpl-v1.zdict` and `ledgers_v3/*.cpack` directly over HTTP, dec
 ```bash
 challenger-archive \
   --from-archive https://archive.lukejudges.com \
-  --from 32571 --to 108750000 \
+  --from 32570 --to 108800000 \
   --pack-size 1000 \
   --workers 10
 ```
@@ -98,7 +108,7 @@ challenger-archive \
 ```bash
 challenger-archive \
   --from-xrpla \
-  --from 32571 --to 108750000 \
+  --from 32570 --to 108800000 \
   --dict ./xrpl-v1.zdict \
   --zstd-level 6 \
   --pack-size 1000 \
@@ -162,7 +172,8 @@ challenger-archive \
 
 ## Related Projects
 
-- [LJ-XRPL/challenger](https://github.com/LJ-XRPL/challenger) — Challenger Rust XRPL validator, Bonneville flat-state DB, and Challenger Light WASM client.
+- [LJ-XRPL/challenger](https://github.com/LJ-XRPL/challenger) — Challenger Rust XRPL validator, Bonneville flat-state DB, `xrpl-light-relay` (29/29 Clio historical RPC parity + optional 65 GB NVMe hot-tier), and full Lakehouse v3 state/bloom/tx-global builders (`crates/challenger-archive`).
+- [archive.lukejudges.com](https://archive.lukejudges.com) — Live public XRPL Mainnet CHALPACK v3 + CHALSTATE v1 archive & developer integration portal.
 
 ## License
 
